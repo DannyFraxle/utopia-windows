@@ -54,7 +54,8 @@ No DOSBox or other emulator is needed. Technical details of the game's data and 
 
 **Effects**
 - Weapon fire, impacts and explosions.
-- Transporter effect for new buildings and units, and for tank teleports.
+- Dust and smoke where a building goes up.
+- Transporter effect for new units and tank teleports.
 - Glowing lamps and crystals, engine glow on aircraft.
 
 **Sound**

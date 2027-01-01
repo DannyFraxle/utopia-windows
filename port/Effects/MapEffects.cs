@@ -4,17 +4,18 @@ namespace Utopia.Effects;
 
 /// <summary>
 /// Decides what effects the map has at any moment: shots and explosions from the fighting, the
-/// transporter when something new appears, engines, lights, crystals and water. Places are in
+/// transporter when a new unit appears, dust and smoke where a building goes up, engines, lights, crystals and water. Places are in
 /// whole-map pixels and times in seconds.
 /// </summary>
 internal sealed class MapEffects(GameMap map)
 {
-    private enum Kind { Bolt, Impact, Explosion, Transport }
+    private enum Kind { Bolt, Impact, Explosion, Transport, Build }
 
     private readonly record struct Effect(Kind Kind, double Start, float Length, PointF At, PointF To, Color Colour, float Size);
 
     private static readonly Color TankShot = Color.FromArgb(255, 170, 40), CraftShot = Color.FromArgb(60, 220, 255),
         AlienShot = Color.FromArgb(150, 255, 60), Fire = Color.FromArgb(255, 130, 30), Beam = Color.FromArgb(110, 200, 255),
+        Dust = Color.FromArgb(205, 195, 180), Soot = Color.FromArgb(105, 98, 95),
         Lamp = Color.FromArgb(255, 200, 70), Gem = Color.FromArgb(255, 150, 255), Engine = Color.FromArgb(80, 140, 255);
 
     private readonly List<Effect> effects = [];
@@ -55,7 +56,7 @@ internal sealed class MapEffects(GameMap map)
             foreach (int cell in nowBuildings.Except(buildings))
             {
                 var (x, bottom) = MapRenderer.Position(cell % GameMap.Columns, cell / GameMap.Columns);
-                effects.Add(new(Kind.Transport, now, 1.6f, new PointF(x + 16, bottom - 8), default, Beam, 1.4f));
+                effects.Add(new(Kind.Build, now, 2.2f, new PointF(x + 16, bottom - 8), default, Dust, 1));
             }
         }
         units = nowUnits;
@@ -77,6 +78,7 @@ internal sealed class MapEffects(GameMap map)
         effects.Add(new(Kind.Bolt, now - 0.15, 0.22f, new PointF(at.X - 60, at.Y - 50), new PointF(at.X + 20, at.Y - 10), CraftShot, 1));
         effects.Add(new(Kind.Explosion, now - 0.3, 1.4f, at, default, Fire, 1));
         effects.Add(new(Kind.Transport, now - 0.7, 1.6f, new PointF(at.X + 70, at.Y + 10), default, Beam, 1.4f));
+        effects.Add(new(Kind.Build, now - 0.6, 2.2f, new PointF(at.X - 70, at.Y + 20), default, Dust, 1));
     }
 
     /// <summary>Forget what was there before: what appeared while the map was closed is not news.</summary>
@@ -154,11 +156,33 @@ internal sealed class MapEffects(GameMap map)
                     s.Glow(at.X, at.Y - 5 * unit, (5 + 8 * t) * unit, Color.White, MathF.Max(0, 1 - 3.5f * t));
                     Sparks(s, at, unit * 2.2f, t, 22, e);
                     break;
+                case Kind.Build:
+                    Construction(s, at, unit, t, e);
+                    break;
                 case Kind.Transport:
                     s.Transport(at.X, at.Y + 10 * unit, 15 * unit, 52 * unit, e.Colour, t, time);
                     s.Glow(at.X, at.Y + 6 * unit, 26 * unit, e.Colour, 0.6f * MathF.Sin(MathF.PI * t));
                     break;
             }
+        }
+    }
+
+    /// <summary>
+    /// A building going up: puffs of dust and smoke round its footing, one after another, each swelling,
+    /// drifting upwards and thinning away.
+    /// </summary>
+    private static void Construction(Shaders s, PointF at, float unit, float t, Effect e)
+    {
+        const int Puffs = 18;
+        var random = new Random((int)(e.Start * 1000) ^ (int)e.At.X * 31 ^ (int)e.At.Y);
+        for (int i = 0; i < Puffs; i++)
+        {
+            float across = random.NextSingle() * 2 - 1, depth = random.NextSingle() * 2 - 1;
+            float begins = i * 0.5f / Puffs, age = (t - begins) / 0.5f;
+            if (age is < 0 or >= 1) continue;
+            float x = at.X + across * 13 * unit + across * 5 * age * unit;
+            float y = at.Y + depth * 6 * unit - (3 + 16 * age) * age * unit;
+            s.Puff(x, y, (3.5f + 6 * age) * unit, i % 3 == 0 ? Soot : Dust, 0.85f * MathF.Min(1, age * 6) * (1 - age));
         }
     }
 

@@ -93,6 +93,24 @@ internal sealed class Shaders
             }
     }
 
+    /// <summary>A soft round cloud of a colour, laid over the picture.</summary>
+    public void Puff(float cx, float cy, float radius, Color colour, float strength)
+    {
+        if (radius < 0.5f || strength <= 0.01f || !Sees(cx, cy, radius)) return;
+        var (left, top, right, bottom) = Box(cx - radius, cy - radius, cx + radius, cy + radius);
+        for (int y = top; y <= bottom; y++)
+            for (int x = left; x <= right; x++)
+            {
+                float d = ((x - cx) * (x - cx) + (y - cy) * (y - cy)) / (radius * radius);
+                if (d >= 1) continue;
+                float k = MathF.Min(1, (1 - d) * 1.6f) * strength;
+                int p = Frame[y * Width + x];
+                int r = p >> 16 & 255, g = p >> 8 & 255, b = p & 255;
+                Frame[y * Width + x] = unchecked((int)0xFF000000)
+                    | (int)(r + (colour.R - r) * k) << 16 | (int)(g + (colour.G - g) * k) << 8 | (int)(b + (colour.B - b) * k);
+            }
+    }
+
     /// <summary>Darkens a round patch: smoke.</summary>
     public void Smoke(float cx, float cy, float radius, float strength)
     {

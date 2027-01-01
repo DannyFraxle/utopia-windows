@@ -53,6 +53,7 @@ internal sealed class GameWindow : Form
     private Map.GameMap palette;
     private readonly Queue<(double Wait, Action Do)> clicks = new(); // a click on the map being passed to the game
     private double clickDue, pressedInGame;
+    private readonly Queue<(PointF At, int Button)> waiting = new(); // clicks made while one is being passed on
     private readonly Queue<(double At, Action Do)> later = new();    // keys to press shortly
     private bool onPanel;                // the button went down on a panel, so the game has the mouse
     private Point dragFrom, pressedAt;
@@ -124,6 +125,8 @@ internal sealed class GameWindow : Form
                 clicks.Dequeue().Do();
                 if (clicks.Count > 0) clickDue = now + clicks.Peek().Wait;
             }
+            if (hud.State != Ui.GameScreen.Main) waiting.Clear();   // a window has come up: they were for the map
+            else if (clicks.Count == 0 && waiting.Count > 0) NextClick(now);
             redraw |= ScrollAtEdges(elapsed);
             if (hud.State != Ui.GameScreen.Main) scrolling = Point.Empty;
             if (!scrolling.IsEmpty && now - scrollingSince >= 0.35)
@@ -146,7 +149,7 @@ internal sealed class GameWindow : Form
                 mapInterval = Math.Clamp(map.Cost * 1.8, 0.03, 0.066);
             }
         }
-        else clicks.Clear();
+        else { clicks.Clear(); waiting.Clear(); }
 
         UpdatePointer();
 
@@ -229,8 +232,11 @@ internal sealed class GameWindow : Form
         if (pointer.Update(scale, palette.Colours, out var cursor)) Cursor = cursor;
     }
 
+    private static readonly Version version = typeof(GameWindow).Assembly.GetName().Version;
+    private static string Release => $"{version.Major}.{version.Minor} build {version.Build}";
+
     private void SetTitle() =>
-        Text = $"Utopia - {sound.Description} (F10 changes)   F3 speed {(fast ? "fast" : "original")}   F5 reverb {(sound.Reverb ? "on" : "off")}   F6 tunes {(sound.Sequence ? "in sequence" : "single")}   F4 money cheat {(moneyCheat ? "on" : "off")}   F9 original screen   F7 effects   F8 smoothing {(smoothing ? "on" : "off")}";
+        Text = $"Utopia {Release} - {sound.Description} (F10 changes)   F3 speed {(fast ? "fast" : "original")}   F5 reverb {(sound.Reverb ? "on" : "off")}   F6 tunes {(sound.Sequence ? "in sequence" : "single")}   F4 money cheat {(moneyCheat ? "on" : "off")}   F9 original screen   F7 effects   F8 smoothing {(smoothing ? "on" : "off")}";
 
     /// <summary>Smoothing applies to the graphics screen, not to the text screens.</summary>
     private bool Smoothed => smoothing && machine.Vga.Mode > 3;
@@ -321,21 +327,29 @@ internal sealed class GameWindow : Form
         machine.Mouse((int)((pan.X + f.X / zoom) * 639), (int)((pan.Y + f.Y / zoom) * 199), buttons);
     }
 
-    private static bool Moved(Point a, Point b) => Math.Abs(a.X - b.X) + Math.Abs(a.Y - b.Y) > 5;
+    private static bool Moved(Point a, Point b) => Math.Abs(a.X - b.X) + Math.Abs(a.Y - b.Y) > Slip;
 
     private void SendToGame(PointF game) => machine.Mouse((int)(game.X * 2), (int)game.Y, buttons);
 
-    /// <summary>Does a click at a spot of the full map in the game: brings the spot into its view first.</summary>
+    /// <summary>Does a click at a spot of the full map in the game. Quick clicks take their turn.</summary>
     private void ClickInGame(Point p, int button)
     {
-        if (clicks.Count > 0 || !map.CellPoint(p, out var at)) return;
-        double now = clock.Elapsed.TotalSeconds;
-        map.Bring(at);
-        clickDue = now + 0.2;
-        clicks.Enqueue((0.2, () => SendToGame(map.OnGameScreen(at))));
-        clicks.Enqueue((0.1, () => { buttons |= button; SendToGame(map.OnGameScreen(at)); }));
-        clicks.Enqueue((0.15, () => { buttons &= ~button; SendToGame(map.OnGameScreen(at)); }));
+        if (waiting.Count < 8 && map.CellPoint(p, out var at)) waiting.Enqueue((at, button));
     }
+
+    /// <summary>Starts on the next click: brings its spot into the game's view, then moves, presses and lets go.</summary>
+    private void NextClick(double now)
+    {
+        var (at, button) = waiting.Dequeue();
+        map.Bring(at);
+        clickDue = now + 0.12;
+        clicks.Enqueue((0.12, () => SendToGame(map.OnGameScreen(at))));
+        clicks.Enqueue((0.08, () => { buttons |= button; SendToGame(map.OnGameScreen(at)); }));
+        clicks.Enqueue((0.12, () => { buttons &= ~button; SendToGame(map.OnGameScreen(at)); }));
+    }
+
+    // How far the mouse may slip during a click before it counts as a drag.
+    private const int Slip = 14;
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
@@ -467,7 +481,10 @@ internal sealed class GameWindow : Form
         {
             bool unit = clicking && map.IsUnitAt(e.Location);
             map.Select(clicking ? new Rectangle(e.Location, Size.Empty) : map.Box, add);
+            bool slipped = !clicking && map.Units.Any == false
+                && Math.Abs(e.X - pressedAt.X) < 3 * Slip && Math.Abs(e.Y - pressedAt.Y) < 3 * Slip;
             if (clicking && !unit && !add) ClickInGame(e.Location, 1);
+            else if (slipped && !add) ClickInGame(pressedAt, 1);
         }
         else if (e.Button == MouseButtons.Right && clicking)
         {

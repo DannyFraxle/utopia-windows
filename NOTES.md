@@ -192,3 +192,6 @@ It needs the .NET desktop runtime (9 or later) and must stay under the folder ho
   the user remembers it). The loop waits for retrace, so in play the emulated screen is 60 Hz (intro 70) with
   processor x0.875 or x2 (Machine.OriginalSpeed, FastSpeed). Calendar and music follow the timer and do not change.
   Skipped animation passes: 1120:2ED2 jumps to 2EE4.
+- Version 1.0. The build number (port/Utopia.csproj, BuildNumber) goes up with every change to the exe.
+- A new building raises dust and smoke (MapEffects.Construction); the transporter is for units and teleports.
+- Map clicks queue up (one is passed to the game at a time) and may slip 14 px before counting as a drag.

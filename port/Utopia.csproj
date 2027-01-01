@@ -8,6 +8,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TieredPGO>true</TieredPGO>
+    <!-- Raise the build number with every change that goes into the exe. -->
+    <BuildNumber>101</BuildNumber>
+    <Version>1.0.$(BuildNumber)</Version>
     <RollForward>Major</RollForward>
   </PropertyGroup>
   <ItemGroup>
