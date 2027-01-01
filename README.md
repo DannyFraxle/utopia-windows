@@ -4,7 +4,7 @@
 full-window map, smoothed graphics, zoom, modern unit control, new effects, and the Amiga version's
 sound and music.
 
-**No game files are included.** You need your own copy of the game. See [Setup](#setup).
+**No game files are included.** You need your own copy of the game. See [Download](#download).
 
 ## How the conversion works
 
@@ -62,7 +62,20 @@ No DOSBox or other emulator is needed. Technical details of the game's data and 
 - The Amiga title tune on the intro.
 - The chosen tune repeats, or the three in-game tunes can play in turn.
 
+## Download
+
+The easy way: nothing to install or build.
+
+1. Get `Utopia-windows-x64.zip` from the [latest release](https://github.com/DannyFraxle/utopia-windows/releases/latest).
+2. Unzip it somewhere you can write to, such as your Documents folder. You get a folder called `Utopia`.
+3. Copy your DOS game into a folder called `pc dos` inside it (see step 3 below), and optionally the
+   Amiga disk into `amiga whdload` (step 4).
+4. Double click `Utopia.exe`. The program is not signed, so if Windows warns you, choose **More info**,
+   then **Run anyway**.
+
 ## Setup
+
+To build it yourself instead:
 
 ### 1. Install the .NET 9 SDK
 
