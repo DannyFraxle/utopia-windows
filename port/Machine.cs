@@ -3,7 +3,21 @@ namespace Utopia;
 /// <summary>Memory, ports, interrupt sources and the BIOS services.</summary>
 public sealed class Machine
 {
-    public const double InstructionsPerSecond = 4_000_000;
+    public const double InstructionsPerSecond = 4_000_000;      // the PC the game was paced for
+
+    /// <summary>
+    /// How much faster than that the processor runs. The game's main loop (movement, scrolling) goes as
+    /// fast as the processor, while the calendar and the music keep to the timer. Run faster,
+    /// buildings animate on every other pass.
+    /// </summary>
+    public double Speed { get; set; } = 1;
+    // The main loop waits for the screen, so it goes a whole fraction of the screen's rate. As played it was
+    // about 15 a second: with a 60 Hz screen these speeds make it every fourth refresh, or every second.
+    public const double OriginalSpeed = 0.875, FastSpeed = 2;              // 15 and 30 a second
+    public double Rate => InstructionsPerSecond * Speed;
+    private double Refreshes => Speed == 1 ? 70 : 60;          // 70 for the intro, as the VGA had it
+    private long loops;
+    private bool animated;
     public const ushort BiosSegment = 0xF000, SoundCall = 0xF0, SoundTimer = 0xF1;
 
     public Sound.SoundService Sound;
@@ -22,6 +36,12 @@ public sealed class Machine
     public bool OwnPointer;
     public readonly byte[] Pointer = new byte[100];
     public int PointerVersion;
+    private NumberEntry numbers;
+    private Map.GameMap animator;
+
+    /// <summary>How many times the buildings have been animated.</summary>
+    public int AnimationSteps { get; private set; }
+    internal NumberEntry Numbers => numbers ??= new NumberEntry(this);
     // The grey window boxes the game has drawn lately, on its 320 x 200 screen, and when.
     public readonly List<(Rectangle Box, long At)> Windows = new();
     public Action<int, int> Teleported;      // told when a tank is about to teleport: tank record, marker record
@@ -110,7 +130,7 @@ public sealed class Machine
             case 0x3DA:
                 {
                     Vga.ResetAttributeFlipFlop();
-                    double frame = Count % (InstructionsPerSecond / 70) / (InstructionsPerSecond / 70);
+                    double frame = Count % (Rate / Refreshes) / (Rate / Refreshes);
                     return (byte)((frame > 0.92 ? 0x09 : 0) | (Count % 128 < 24 ? 1 : 0));
                 }
             default:
@@ -121,7 +141,7 @@ public sealed class Machine
 
     private int Counter()
     {
-        double perTick = InstructionsPerSecond / 1193182.0;
+        double perTick = Rate / 1193182.0;
         return (int)(pitDivisor - 1 - (long)(Count / perTick) % pitDivisor) & 0xFFFF;
     }
 
@@ -181,7 +201,7 @@ public sealed class Machine
             if (Count >= nextTimer)
             {
                 timerPending = true;
-                nextTimer += InstructionsPerSecond * pitDivisor / 1193182.0;
+                nextTimer += Rate * pitDivisor / 1193182.0;
             }
             if (Cpu.IF && !Cpu.InterruptShadow && (timerPending || scancodes.Count > 0 || (mouseMask & mouseEvents) != 0)) Deliver();
             // The four places a hit is scored, each just before the game plays the sound for it (which
@@ -193,6 +213,18 @@ public sealed class Machine
                 Teleported(Cpu.R[Cpu.DI], Ram[0x1420 + 0xFD76] | Ram[0x1420 + 0xFD77] << 8);
             // About to put the pointer (10 x 10 pixels at DS:SI) on the screen, or into the map's back buffer.
             if (OwnPointer && Cpu.IP is 0xFB09 or 0x0747 && Cpu.S[Cpu.CS] == 0x1120) TakePointer();
+            if (NumberEntry.Watches(Cpu.IP) && Cpu.S[Cpu.CS] == 0x1120) Numbers.Watch();
+            // The buildings in view have just been stepped on a frame (the routine's return): do the others
+            // too, and note it, so that the map can be drawn once for every step.
+            // Run faster, the game would animate faster too: let it only on every other pass, or so.
+            if (Cpu.IP == 0x2EA5 && Cpu.S[Cpu.CS] == 0x1120) animated = loops++ % (Speed > 1 ? 2 : 1) == 0;     // fast: 15 a second
+            // On the passes between, go on to the next cell before this one's frame is changed.
+            if (Cpu.IP == 0x2ED2 && Cpu.S[Cpu.CS] == 0x1120 && !animated) Cpu.IP = 0x2EE4;
+            if (Cpu.IP == 0x2EFA && Cpu.S[Cpu.CS] == 0x1120 && OwnPointer && animated)
+            {
+                (animator ??= new Map.GameMap(this)).AnimateOutsideView();
+                AnimationSteps++;
+            }
             // About to draw a window box: DS:SI gives x, y (pixels), width and height (units of 8).
             if (Cpu.IP == 0xAD43 && Cpu.S[Cpu.CS] == 0x1120) NoteWindow();
             if (Cpu.IP == 0 && Sound != null && IsRolandDriver(Cpu.S[Cpu.CS])) InstallSound();

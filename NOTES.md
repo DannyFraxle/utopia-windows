@@ -44,7 +44,7 @@ Instrument choices are in `port/gs-instruments.txt` (guessed from names, not yet
 
 The mouse wheel zooms, Ctrl + middle click resets, F11 is full screen. Anything the game writes goes to `save/`.
 Headless testing: `Utopia.exe --script "run 5; key 57 32; click 175 37; shot name" OUTDIR`.
-Not done: ScaleFX, larger playfield, saving and loading (untested).
+Saving and loading are untested.
 The game keeps its cursor at DS:6590 (x) and DS:6592 (y).
 
 ## Amiga disks
@@ -171,3 +171,24 @@ It needs the .NET desktop runtime (9 or later) and must stay under the folder ho
 - The game starts every scenario with its view at (48,34); the full map centres on the colony when a different one appears.
 - The date, money and quality readouts and the corner view are drawn without their grey backing (Ui/Hud.cs).
 - The game's four scroll buttons (216,122 46x30) sit bottom right on the full map and scroll the full map itself.
+- Number boxes (NumberEntry.cs): all go through 1120:6D78; buffer DS:00EE, length DS:FD70, money dword DS:1ED1.
+  - and + buttons show beside the box while it waits (Ui/Stepper.cs). F4 is a money cheat (keeps 9,999,999).
+- With a game window open every key goes to the game (digits used to be taken for unit groups).
+- Screens with values to click (loops 1120:A818, B889, C0B7) have their click areas highlighted (NumberEntry.Clickable).
+- The original screens are shown 320 x 200 with square pixels (16:10), not stretched to 4:3.
+- Map word flags: 0x8000 ore, 0x0800 fuel, 0x0400 colony building. Deposits show within 5 cells of a building
+  (1120:9607); radar cover is discs by tile (1120:980E). Map/Survey.cs; buttons ORE, FUEL, RANGE bottom left.
+- Amiga tune reverb is on by default (F5).
+- Flux pods are tiles 0-2; any other building needs one within the 24 x 24 cells round it (1120:1CE8).
+  Map switches ORE, FL, RANGE, POWER sit under the icon panel, drawn from its art (Ui/SwitchPanel.cs).
+- Zoom - and + step 25, 50, 100, 200, 300, 400% (100% = one window pixel per art pixel) under the map switches; the wheel now reaches 25% too.
+- Power view: violet tint and edge, animated arcs between flux pods within range (Effects/PowerArcs.cs).
+- Deposit markers: ore brown, fuel black.
+- The game animates only the 8 x 8 cells it shows (1120:2EA5: pods words 1-3, two radar sets 6-9 and 10-13);
+  GameMap.AnimateOutsideView keeps the rest in step. Never repaint by posting from OnPaint: it starves the timer.
+- The game's main loop (and so its animation) runs about 17.5 times a second; the map redraws on each step
+  (Machine.AnimationSteps). Sampling on a separate clock made buildings skip and flicker.
+- F3: fast (the default in play: loop 30/s, buildings animate every other pass, 15/s) or original (15/s both, as
+  the user remembers it). The loop waits for retrace, so in play the emulated screen is 60 Hz (intro 70) with
+  processor x0.875 or x2 (Machine.OriginalSpeed, FastSpeed). Calendar and music follow the timer and do not change.
+  Skipped animation passes: 1120:2ED2 jumps to 2EE4.

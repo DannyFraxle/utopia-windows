@@ -1,4 +1,3 @@
-using System.Drawing.Imaging;
 using Utopia.Scaling;
 
 namespace Utopia.Map;
@@ -21,10 +20,9 @@ internal sealed class SmoothTiles(uint[] world, int size, int passes) : IDisposa
 
     private sealed class Square
     {
-        public Bitmap Bitmap;
+        public uint[] Pixels;                  // Kept x Kept, once worked out
         public int Version = -1;
         public int Hash;
-        public uint[] Fresh;                   // newly scaled pixels waiting to go into the bitmap
     }
 
     private sealed class Worker(int source, int factor)
@@ -43,10 +41,10 @@ internal sealed class SmoothTiles(uint[] world, int size, int passes) : IDisposa
     public void Changed() => version++;
 
     /// <summary>
-    /// Draws the part of the map starting at 'from', at 'zoom' window pixels per art pixel, over a plain
-    /// drawing of it. False if some squares are still to be done: paint again for more of them.
+    /// Fills a window's pixels with the map starting at 'from', at 'zoom' window pixels per art pixel.
+    /// Squares not yet worked out show the plain art. False if there are still some: paint again.
     /// </summary>
-    public bool Paint(Graphics g, PointF from, float zoom, Size window)
+    public bool Paint(int[] target, Size window, PointF from, float zoom)
     {
         int firstX = Math.Max(0, (int)(from.X / size)), firstY = Math.Max(0, (int)(from.Y / size));
         int lastX = Math.Min((MapRenderer.WorldWidth - 1) / size, (int)((from.X + window.Width / zoom) / size));
@@ -63,36 +61,79 @@ internal sealed class SmoothTiles(uint[] world, int size, int passes) : IDisposa
         workers ??= new ThreadLocal<Worker>(() => new Worker(Source, Factor));
         if (squares.Count > MostKept)
             foreach (var key in squares.Keys.Where(k => k.Item1 < firstX || k.Item1 > lastX || k.Item2 < firstY || k.Item2 > lastY).ToList())
-            {
-                squares[key].Bitmap?.Dispose();
                 squares.Remove(key);
-            }
-        Parallel.ForEach(stale.Take(PerPaint), s => Scale(s.X, s.Y, s.Square));
+        // Most stale squares turn out not to have changed, which is quick to see; only the rest count.
+        Parallel.ForEach(stale, s => Compare(s.X, s.Y, s.Square));
+        stale.RemoveAll(s => s.Square.Version == version);
+        // Squares already on show are all brought up to date together, or an animation would reach one
+        // part of the colony before another. Only squares coming into sight are spread over paints.
+        var fresh = stale.Where(s => s.Square.Pixels == null).ToList();
+        Parallel.ForEach(stale.Where(s => s.Square.Pixels != null).Concat(fresh.Take(PerPaint)), s => Scale(s.X, s.Y, s.Square));
 
+        int columns = MapRenderer.WorldWidth / size + 1;
+        var grid = new uint[columns * (MapRenderer.WorldHeight / size + 1)][];
         for (int y = firstY; y <= lastY; y++)
             for (int x = firstX; x <= lastX; x++)
-            {
-                var square = squares[(x, y)];
-                if (square.Fresh == null && square.Bitmap == null) continue;        // the plain drawing shows
-                if (square.Fresh != null)
-                {
-                    square.Bitmap ??= new Bitmap(Kept, Kept, PixelFormat.Format32bppPArgb);
-                    Screen_.Fill(square.Bitmap, square.Fresh);
-                    square.Fresh = null;
-                }
-                // Whole window pixels, worked out from the same sums on both sides, leave no gaps.
-                int left = (int)MathF.Round((x * size - from.X) * zoom), right = (int)MathF.Round(((x + 1) * size - from.X) * zoom);
-                int top = (int)MathF.Round((y * size - from.Y) * zoom), bottom = (int)MathF.Round(((y + 1) * size - from.Y) * zoom);
-                int inner = Border * Factor;
-                g.DrawImage(square.Bitmap, Rectangle.FromLTRB(left, top, right, bottom),
-                    new Rectangle(inner, inner, size * Factor, size * Factor), GraphicsUnit.Pixel);
-            }
-        return stale.Count <= PerPaint;
+                grid[y * columns + x] = squares[(x, y)].Pixels;
+
+        Draw(target, window, from, zoom, grid, columns);
+        return fresh.Count <= PerPaint;
     }
 
-    private void Scale(int squareX, int squareY, Square square)
+    /// <summary>Samples the squares into the window, blending between neighbours, on every core.</summary>
+    private void Draw(int[] target, Size window, PointF from, float zoom, uint[][] grid, int columns)
     {
-        var worker = workers.Value;
+        int width = window.Width, factor = Factor, kept = Kept;
+
+        // For each column of the window: the art column, its square, and where in that square (in 1/256ths).
+        var art = new int[width];
+        var across = new int[width];
+        var at = new int[width];
+        for (int x = 0; x < width; x++)
+        {
+            float a = from.X + (x + 0.5f) / zoom;
+            if (a < 0 || a >= MapRenderer.WorldWidth) { art[x] = -1; continue; }
+            art[x] = (int)a;
+            across[x] = (int)a / size;
+            at[x] = (int)(((a - across[x] * size + Border) * factor - 0.5f) * 256);
+        }
+
+        Parallel.For(0, window.Height, y =>
+        {
+            var line = target.AsSpan(y * width, width);
+            float a = from.Y + (y + 0.5f) / zoom;
+            if (a < 0 || a >= MapRenderer.WorldHeight) { line.Fill(unchecked((int)0xFF000000)); return; }
+            int down = (int)a / size;
+            int v = (int)(((a - down * size + Border) * factor - 0.5f) * 256);
+            int row = (v >> 8) * kept, fy = v & 255;
+            for (int x = 0; x < width; x++)
+            {
+                if (art[x] < 0) { line[x] = unchecked((int)0xFF000000); continue; }
+                var square = grid[down * columns + across[x]];
+                if (square == null) { line[x] = (int)world[(int)a * MapRenderer.WorldWidth + art[x]]; continue; }
+                int i = row + (at[x] >> 8), fx = at[x] & 255;
+                uint top = Mix(square[i], square[i + 1], fx), bottom = Mix(square[i + kept], square[i + kept + 1], fx);
+                line[x] = (int)Mix(top, bottom, fy);
+            }
+        });
+    }
+
+    private static uint Mix(uint a, uint b, int t)
+    {
+        if (a == b) return a;
+        uint u = (uint)t, s = 256 - u;
+        return 0xFF000000 | ((a & 0xFF00FF) * s + (b & 0xFF00FF) * u >> 8 & 0xFF00FF) | ((a & 0xFF00) * s + (b & 0xFF00) * u >> 8 & 0xFF00);
+    }
+
+    /// <summary>Marks a square as up to date if its part of the map is as it was.</summary>
+    private void Compare(int squareX, int squareY, Square square)
+    {
+        if (square.Pixels != null && Load(squareX, squareY, workers.Value) == square.Hash) square.Version = version;
+    }
+
+    /// <summary>Takes a square's part of the map, and says what it amounts to.</summary>
+    private int Load(int squareX, int squareY, Worker worker)
+    {
         for (int y = 0; y < Source; y++)
         {
             int fromY = Math.Clamp(squareY * size - Margin + y, 0, MapRenderer.WorldHeight - 1);
@@ -104,22 +145,59 @@ internal sealed class SmoothTiles(uint[] world, int size, int passes) : IDisposa
         }
         var code = new HashCode();
         code.AddBytes(System.Runtime.InteropServices.MemoryMarshal.AsBytes(worker.In.AsSpan()));
-        int hash = code.ToHashCode();
+        return code.ToHashCode();
+    }
+
+    private void Scale(int squareX, int squareY, Square square)
+    {
+        var worker = workers.Value;
+        square.Hash = Load(squareX, squareY, worker);
         square.Version = version;
-        if (square.Bitmap != null && hash == square.Hash) return;
-        square.Hash = hash;
 
         worker.Scaler.Scale(worker.In, Source, Source, worker.Out, passes, worker.Between);
-        var kept = new uint[Kept * Kept];
+        var kept = square.Pixels ?? new uint[Kept * Kept];
         int skip = (Margin - Border) * Factor, row = Source * Factor;
         for (int y = 0; y < Kept; y++)
             Array.Copy(worker.Out, (y + skip) * row + skip, kept, y * Kept, Kept);
-        square.Fresh = kept;
+        square.Pixels = kept;
     }
 
-    public void Dispose()
+    public void Dispose() => workers?.Dispose();
+
+    /// <summary>The map without ScaleFX: sharp close up, averaged when shrunk so the ground does not shimmer.</summary>
+    public static void PaintPlain(uint[] world, int[] target, Size window, PointF from, float zoom)
     {
-        foreach (var square in squares.Values) square.Bitmap?.Dispose();
-        workers?.Dispose();
+        int width = window.Width, n = zoom >= 1 ? 1 : Math.Min(4, (int)MathF.Ceiling(1 / zoom));
+        var columns = new int[width * n];
+        for (int x = 0; x < columns.Length; x++)
+        {
+            float a = from.X + (x + 0.5f) / (zoom * n);
+            columns[x] = a < 0 || a >= MapRenderer.WorldWidth ? -1 : (int)a;
+        }
+        Parallel.For(0, window.Height, y =>
+        {
+            Span<int> rows = stackalloc int[4];
+            for (int j = 0; j < n; j++)
+            {
+                float a = from.Y + (y * n + j + 0.5f) / (zoom * n);
+                rows[j] = a < 0 || a >= MapRenderer.WorldHeight ? -1 : (int)a * MapRenderer.WorldWidth;
+            }
+            for (int x = 0; x < width; x++)
+            {
+                uint r = 0, g = 0, b = 0;
+                for (int j = 0; j < n; j++)
+                    for (int i = 0; i < n; i++)
+                    {
+                        int column = columns[x * n + i];
+                        if (rows[j] < 0 || column < 0) continue;            // off the map is black
+                        uint c = world[rows[j] + column];
+                        r += c >> 16 & 255;
+                        g += c >> 8 & 255;
+                        b += c & 255;
+                    }
+                uint count = (uint)(n * n);
+                target[y * width + x] = (int)(0xFF000000 | r / count << 16 | g / count << 8 | b / count);
+            }
+        });
     }
 }

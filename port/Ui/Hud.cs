@@ -35,6 +35,65 @@ internal sealed class Hud
     private readonly List<(Rectangle Source, RectangleF Place)> pieces = [];
 
     private bool messageShown;
+    private RectangleF switches;               // the map's own buttons, under the icons
+    private (int Hash, Bitmap Picture) switchPicture, zoomPicture;
+    private RectangleF zooms;                  // the zoom buttons, under the switches
+
+    /// <summary>The zoom button under a point of the window: 0 minus, 1 plus, or -1.</summary>
+    public int ZoomAt(Point p)
+    {
+        if (zooms.IsEmpty) return -1;
+        var at = new PointF((p.X - zooms.X) / Scale, (p.Y - zooms.Y) / Scale);
+        for (int i = 0; i < 2; i++)
+            if (((RectangleF)SwitchPanel.Button(i)).Contains(at)) return i;
+        return -1;
+    }
+
+    /// <summary>The switch under a point of the window (see SwitchPanel), or -1.</summary>
+    public int SwitchAt(Point p)
+    {
+        if (switches.IsEmpty) return -1;
+        var at = new PointF((p.X - switches.X) / Scale, (p.Y - switches.Y) / Scale);
+        for (int i = 0; i < SwitchPanel.Count; i++)
+            if (((RectangleF)SwitchPanel.Button(i)).Contains(at)) return i;
+        return -1;
+    }
+
+    /// <summary>Draws the switches from a screen smoothed n times, those in on (one bit each) lit.</summary>
+    public void DrawSwitches(Graphics g, int n, int on, int spent)
+    {
+        if (switches.IsEmpty) return;
+        var icons = new uint[Icons.Width * Icons.Height];
+        for (int y = 0; y < Icons.Height; y++)
+            Array.Copy(looked, (Icons.Y + y) * Width + Icons.X, icons, y * Icons.Width, Icons.Width);
+        Panel(g, icons, n, on, SwitchPanel.Compose, SwitchPanel.Height, switches, ref switchPicture);
+        Panel(g, icons, n, spent, SwitchPanel.ComposeZooms, SwitchPanel.ZoomHeight, zooms, ref zoomPicture);
+    }
+
+    /// <summary>Draws one panel of buttons, composing and smoothing it again only when it has changed.</summary>
+    private void Panel(Graphics g, uint[] icons, int n, int state, Func<uint[], int, uint[]> compose, int height,
+        RectangleF place, ref (int Hash, Bitmap Picture) kept)
+    {
+        var code = new HashCode();
+        foreach (uint c in icons) code.Add(c);
+        code.Add(state);
+        code.Add(n);
+        int hash = code.ToHashCode();
+        if (kept.Picture == null || kept.Hash != hash)
+        {
+            var art = compose(icons, state);
+            var large = art;
+            if (n == ScaleFx.Factor)
+            {
+                large = new uint[art.Length * n * n];
+                (scaler ??= new ScaleFx()).Scale(art, SwitchPanel.Width, height, large);
+            }
+            kept.Picture?.Dispose();
+            kept = (hash, new Bitmap(SwitchPanel.Width * n, height * n, PixelFormat.Format32bppPArgb));
+            Screen_.Fill(kept.Picture, large);
+        }
+        g.DrawImage(kept.Picture, place);
+    }
 
     public GameScreen State { get; private set; } = GameScreen.Full;
 
@@ -56,7 +115,7 @@ internal sealed class Hud
         {
             State = GameScreen.Main;
             // Boxes drawn a while ago have gone again. (One just drawn may be a popup still on its way.)
-            machine.Windows.RemoveAll(w => w.At < machine.Count - Machine.InstructionsPerSecond / 2);
+            machine.Windows.RemoveAll(w => w.At < machine.Count - machine.Rate / 2);
         }
         else
         {
@@ -117,6 +176,11 @@ internal sealed class Hud
             Put(Money, (window.Width - Money.Width * k) / 2, gap);
             Put(Quality, window.Width - (Radar.Width + Quality.Width) * k - 2 * gap, gap);
         }
+        switches = State == GameScreen.Main
+            ? new RectangleF(window.Width - SwitchPanel.Width * k - gap, (Radar.Height + Icons.Height) * k + 3 * gap, SwitchPanel.Width * k, SwitchPanel.Height * k)
+            : RectangleF.Empty;
+        zooms = switches.IsEmpty ? RectangleF.Empty
+            : new RectangleF(switches.X, switches.Bottom + gap, SwitchPanel.Width * k, SwitchPanel.ZoomHeight * k);
         // Where a popup's second box covers them, leave them out, down to the icons still in use.
         int cut = State == GameScreen.Popup && topRightCovered ? LowerIcons - Icons.Top : 0;
         if (cut == 0) Put(Radar, window.Width - Radar.Width * k - gap, gap);
@@ -154,6 +218,18 @@ internal sealed class Hud
 
     private static PointF Map(Rectangle source, RectangleF place, PointF p) =>
         new(source.X + (p.X - place.X) * source.Width / place.Width, source.Y + (p.Y - place.Y) * source.Height / place.Height);
+
+    /// <summary>The popup's place on the game's screen, and where it is in the window.</summary>
+    public (Rectangle Source, RectangleF Place)? Popup => State == GameScreen.Popup && pieces.Count > 0 ? pieces[0] : null;
+
+    /// <summary>Beside the popup, level with a row of the game's screen.</summary>
+    public (PointF At, float Pixel)? BesidePopup(float row)
+    {
+        if (State != GameScreen.Popup || pieces.Count == 0) return null;
+        var (source, place) = pieces[0];
+        float k = place.Width / source.Width;
+        return (new PointF(place.Right + 3 * k, place.Y + (row + 3 - source.Y) * k), k);
+    }
 
     /// <summary>Which way the scroll button under a point of the game's screen goes: each is -1 or 1. Else empty.</summary>
     public static Point ArrowAt(PointF game)

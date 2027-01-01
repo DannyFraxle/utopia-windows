@@ -20,7 +20,7 @@ public sealed class AmigaSound
     private ModPlayer tune;
     private float volume = 1, fadePerSample;
     private readonly Reverb room = new();
-    private bool reverb;
+    private bool reverb = true;      // on unless turned off with F5
 
     /// <summary>Reverberation on the tunes (not the effects).</summary>
     public bool Reverb

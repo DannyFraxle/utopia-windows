@@ -41,17 +41,27 @@ internal sealed class GameWindow : Form
     private readonly Effects.GameScreenEffects screenEffects;
     private bool classic;                // F9: the original screen instead of the full map
     private Point scrolling;             // which way a held scroll button points
+    private Ui.Stepper stepper;          // - and + beside a number the game is asking for
+    private bool moneyCheat;             // F4: keeps the money full
+    private Point mouseAt;
+    private bool onSwitch;               // the button went down on one of them
+    private int valueScreen;             // which screen of clickable values was last drawn
     private double scrollingSince;
     private bool mapOpened, overlaid;
     private readonly Ui.Hud hud = new();
     private readonly Ui.GamePointer pointer;
     private Map.GameMap palette;
-    private readonly Queue<(double At, Action Do)> clicks = new();   // a click on the map being passed to the game
+    private readonly Queue<(double Wait, Action Do)> clicks = new(); // a click on the map being passed to the game
+    private double clickDue, pressedInGame;
+    private readonly Queue<(double At, Action Do)> later = new();    // keys to press shortly
     private bool onPanel;                // the button went down on a panel, so the game has the mouse
     private Point dragFrom, pressedAt;
     private bool clicking;               // a button went down and has not moved far: not a drag
     private bool selecting;              // the left button is down on the map
     private double mapChecked, ordersChecked, effectsDrawn;
+    private int stepsDrawn;
+    private double mapInterval = 0.066;
+    private bool fast = true;                          // F3
 
     public GameWindow(Machine machine, Sound.SoundService sound)
     {
@@ -66,7 +76,7 @@ internal sealed class GameWindow : Form
         Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath);     // the program's own, from Utopia.ico
         SetTitle();
         ResizeRedraw = true;
-        ClientSize = new Size(1280, 960);
+        ClientSize = new Size(1280, 800);
         BackColor = Color.Black;
         DoubleBuffered = true;
         KeyPreview = true;
@@ -78,7 +88,8 @@ internal sealed class GameWindow : Form
     {
         double now = clock.Elapsed.TotalSeconds, elapsed = Math.Min(now - last, 0.1);
         last = now;
-        machine.Run((long)(elapsed * Machine.InstructionsPerSecond));
+        machine.Speed = !map.Available ? 1 : fast ? Machine.FastSpeed : Machine.OriginalSpeed;        // not the intro, which keeps time with its music
+        machine.Run((long)(elapsed * machine.Rate));
         if (machine.Exited) { Close(); return; }
         if (now - ordersChecked >= 0.25)       // attack orders carry on with the map closed
         {
@@ -90,6 +101,8 @@ internal sealed class GameWindow : Form
         bool graphics = machine.Vga.Mode > 3;
         var before = hud.State;
         hud.Look(frame, machine);
+        // Not until a map is up: before that there is no money to fill.
+        if (moneyCheat && map.Available) machine.Numbers.FillMoney();
 
         bool overlay = !classic && map.Available && hud.State != Ui.GameScreen.Full;
         if (overlay && !mapOpened)
@@ -105,7 +118,12 @@ internal sealed class GameWindow : Form
             hud.Arrange(ClientSize);
             map.Outline = false;
             map.MessageTop = (int)(16 * hud.Scale);
-            while (clicks.Count > 0 && now >= clicks.Peek().At) clicks.Dequeue().Do();
+            // One step a tick, each a while after the last was really done, however late that was.
+            if (clicks.Count > 0 && now >= clickDue)
+            {
+                clicks.Dequeue().Do();
+                if (clicks.Count > 0) clickDue = now + clicks.Peek().Wait;
+            }
             redraw |= ScrollAtEdges(elapsed);
             if (hud.State != Ui.GameScreen.Main) scrolling = Point.Empty;
             if (!scrolling.IsEmpty && now - scrollingSince >= 0.35)
@@ -113,16 +131,32 @@ internal sealed class GameWindow : Form
                 map.Scroll(scrolling, (float)(EdgeSpeed * elapsed) / 3);
                 redraw = true;
             }
-            if (now - mapChecked >= 0.066)
+            // Smoothing still to do is picked up on a later tick: asking for it from the paint itself
+            // crowds out the timer and the mouse, and the game all but stops.
+            redraw |= map.Unfinished;
+            // Drawn on every animation step (about 17 a second): looking on a clock of our own would
+            // miss some and show others twice.
+            if (machine.AnimationSteps != stepsDrawn || now - mapChecked >= mapInterval)
             {
                 mapChecked = now;
+                stepsDrawn = machine.AnimationSteps;
                 if (hud.State == Ui.GameScreen.Main) map.FindColony();
                 redraw |= map.Refresh();
+                // As often as the machine can manage, for smooth movement, without crowding out the rest.
+                mapInterval = Math.Clamp(map.Cost * 1.8, 0.03, 0.066);
             }
         }
         else clicks.Clear();
 
         UpdatePointer();
+
+        if (later.Count > 0 && now >= later.Peek().At) later.Dequeue().Do();
+        stepper ??= new Ui.Stepper(machine.Numbers);
+        bool stepping = stepper.Shown;
+        ArrangeStepper();
+        stepper.Tick(now);
+        if (stepper.Shown != stepping) Invalidate();
+        if (machine.Numbers.Screen != valueScreen) { valueScreen = machine.Numbers.Screen; Invalidate(); }
 
         // Smoothing takes some work, so at most 30 new pictures of the game's screen a second, and only new ones.
         if (graphics && now - smoothedAt >= 1.0 / 30)
@@ -133,12 +167,57 @@ internal sealed class GameWindow : Form
         if (!smoothing || !graphics) redraw |= !overlay;
 
         // Effects move, so they want a new picture about thirty times a second.
-        bool moving = overlay ? map.Effects : Teleporting;
+        bool moving = overlay ? map.Effects || map.ShowPower : Teleporting;
         if (redraw || moving && now - effectsDrawn >= 0.033)
         {
             effectsDrawn = now;
             Invalidate();
         }
+    }
+
+    /// <summary>
+    /// Lights up the places where a click changes a value, brighter under the mouse. window is the game's
+    /// box; shown is the part of its screen that is at place in this window.
+    /// </summary>
+    private void PaintClickable(Graphics g, Rectangle window, Rectangle shown, RectangleF place)
+    {
+        if (machine.Numbers.Screen == 0) return;
+        float k = place.Width / shown.Width;
+        using var fill = new SolidBrush(Color.FromArgb(30, 255, 255, 120));
+        using var over = new SolidBrush(Color.FromArgb(75, 255, 255, 120));
+        using var edge = new Pen(Color.FromArgb(90, 255, 255, 120), 1);
+        using var bright = new Pen(Color.FromArgb(230, 255, 255, 0), 2);
+        foreach (var area in machine.Numbers.Clickable(window))
+        {
+            var r = new RectangleF(place.X + (area.X - shown.X) * k, place.Y + (area.Y - shown.Y) * k, area.Width * k, area.Height * k);
+            r.Inflate(-1, -1.5f);
+            bool hot = r.Contains(mouseAt);
+            g.FillRectangle(hot ? over : fill, r);
+            g.DrawRectangle(hot ? bright : edge, r.X, r.Y, r.Width, r.Height);
+        }
+    }
+
+    /// <summary>The buttons go beside the window asking for the number, or else just after the digits.</summary>
+    private void ArrangeStepper()
+    {
+        var place = machine.Numbers.Place;
+        if (overlaid && hud.BesidePopup(place.Y) is var (beside, pixel)) stepper.Arrange(beside, 11 * pixel, ClientSize);
+        else
+        {
+            var picture = Picture();
+            float k = picture.Width / 320;
+            var after = new PointF(picture.X + (place.X + machine.Numbers.Room * 7 + 24) * k, picture.Y + (place.Y + 3) * k);
+            stepper.Arrange(after, 11 * k, ClientSize);
+        }
+    }
+
+    /// <summary>Presses Enter in the game, putting the present value in the box first if nothing has been typed.</summary>
+    private void EnterNumber()
+    {
+        machine.Numbers.Set(machine.Numbers.Value);
+        var at = clock.Elapsed.TotalSeconds;
+        later.Enqueue((at + 0.1, () => Send(Keys.Enter, true)));
+        later.Enqueue((at + 0.15, () => Send(Keys.Enter, false)));
     }
 
     /// <summary>Keeps the Windows cursor looking like the game's pointer, at the size of what it is over.</summary>
@@ -151,7 +230,7 @@ internal sealed class GameWindow : Form
     }
 
     private void SetTitle() =>
-        Text = $"Utopia - {sound.Description} (F10 changes)   F5 reverb {(sound.Reverb ? "on" : "off")}   F6 tunes {(sound.Sequence ? "in sequence" : "single")}   F9 original screen   F7 effects   F8 smoothing {(smoothing ? "on" : "off")}";
+        Text = $"Utopia - {sound.Description} (F10 changes)   F3 speed {(fast ? "fast" : "original")}   F5 reverb {(sound.Reverb ? "on" : "off")}   F6 tunes {(sound.Sequence ? "in sequence" : "single")}   F4 money cheat {(moneyCheat ? "on" : "off")}   F9 original screen   F7 effects   F8 smoothing {(smoothing ? "on" : "off")}";
 
     /// <summary>Smoothing applies to the graphics screen, not to the text screens.</summary>
     private bool Smoothed => smoothing && machine.Vga.Mode > 3;
@@ -185,10 +264,10 @@ internal sealed class GameWindow : Form
         map?.Resize(ClientSize);
     }
 
-    /// <summary>Where the picture goes: 4:3, centred.</summary>
+    /// <summary>Where the picture goes: 320 x 200 with square pixels, centred.</summary>
     private RectangleF Picture()
     {
-        float w = Math.Min(ClientSize.Width, ClientSize.Height * 4f / 3), h = w * 3 / 4;
+        float w = Math.Min(ClientSize.Width, ClientSize.Height * 1.6f), h = w / 1.6f;
         return new RectangleF((ClientSize.Width - w) / 2, (ClientSize.Height - h) / 2, w, h);
     }
 
@@ -198,7 +277,6 @@ internal sealed class GameWindow : Form
         if (overlaid)
         {
             map.Paint(g);
-            if (map.Unfinished) BeginInvoke(Invalidate);
             if (screen == null) return;
             if (hud.State == Ui.GameScreen.Popup)
             {
@@ -208,6 +286,11 @@ internal sealed class GameWindow : Form
             g.InterpolationMode = Smoothed ? InterpolationMode.Bilinear : InterpolationMode.NearestNeighbor;
             g.PixelOffsetMode = PixelOffsetMode.Half;
             hud.Draw(g, Smoothed ? smooth.Bitmap : screen);
+            hud.DrawSwitches(g, Smoothed ? smooth.Bitmap.Width / 320 : 1,
+                (map.ShowOre ? 1 : 0) | (map.ShowFuel ? 2 : 0) | (map.ShowRange ? 4 : 0) | (map.ShowPower ? 8 : 0),
+                (map.Magnification <= Ui.SwitchPanel.Zooms[0] * 1.01f ? 1 : 0) | (map.Magnification >= Ui.SwitchPanel.Zooms[^1] * 0.99f ? 2 : 0));
+            if (hud.Popup is var (part, place)) PaintClickable(g, part, part, place);
+            stepper?.Draw(g);
             return;
         }
         if (screen == null) return;
@@ -217,6 +300,10 @@ internal sealed class GameWindow : Form
         g.PixelOffsetMode = PixelOffsetMode.Half;
         var source = new RectangleF(pan.X * picture.Width, pan.Y * picture.Height, picture.Width / zoom, picture.Height / zoom);
         g.DrawImage(picture, Picture(), source, GraphicsUnit.Pixel);
+        // The original screen: the game's last box on the left says how wide the window of values is.
+        var box = machine.Windows.LastOrDefault(w => w.Box.Left < 240 && w.Box.Top < 160).Box;
+        if (!box.IsEmpty && zoom == 1) PaintClickable(g, box, new Rectangle(0, 0, 320, 200), Picture());
+        stepper?.Draw(g);
     }
 
     private PointF Fraction(Point p)
@@ -244,13 +331,16 @@ internal sealed class GameWindow : Form
         if (clicks.Count > 0 || !map.CellPoint(p, out var at)) return;
         double now = clock.Elapsed.TotalSeconds;
         map.Bring(at);
-        clicks.Enqueue((now + 0.2, () => SendToGame(map.OnGameScreen(at))));
-        clicks.Enqueue((now + 0.3, () => { buttons |= button; SendToGame(map.OnGameScreen(at)); }));
-        clicks.Enqueue((now + 0.45, () => { buttons &= ~button; SendToGame(map.OnGameScreen(at)); }));
+        clickDue = now + 0.2;
+        clicks.Enqueue((0.2, () => SendToGame(map.OnGameScreen(at))));
+        clicks.Enqueue((0.1, () => { buttons |= button; SendToGame(map.OnGameScreen(at)); }));
+        clicks.Enqueue((0.15, () => { buttons &= ~button; SendToGame(map.OnGameScreen(at)); }));
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
+        mouseAt = e.Location;
+        if (valueScreen != 0) Invalidate();
         if (!overlaid) { SendMouse(e.Location); return; }
         bool panel = hud.ToGame(e.Location, out var game);
         PointAt(panel || onPanel || hud.State != Ui.GameScreen.Main ? null : e.Location);
@@ -292,8 +382,27 @@ internal sealed class GameWindow : Form
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
+        if (e.Button == MouseButtons.Left && stepper?.Press(e.Location, clock.Elapsed.TotalSeconds, EnterNumber) == true) { Invalidate(); return; }
         if (overlaid)
         {
+            if (e.Button == MouseButtons.Left && hud.SwitchAt(e.Location) is var which && which >= 0)
+            {
+                if (which == 0) map.ShowOre = !map.ShowOre;
+                else if (which == 1) map.ShowFuel = !map.ShowFuel;
+                else if (which == 2) map.ShowRange = !map.ShowRange;
+                else map.ShowPower = !map.ShowPower;
+                onSwitch = true;
+                map.Refresh();
+                Invalidate();
+                return;
+            }
+            if (e.Button == MouseButtons.Left && hud.ZoomAt(e.Location) is var level && level >= 0)
+            {
+                map.Magnify(Ui.SwitchPanel.NextZoom(map.Magnification, level == 0 ? -1 : 1));
+                onSwitch = true;
+                Invalidate();
+                return;
+            }
             bool panel = hud.ToGame(e.Location, out var game);
             if (panel && hud.State == Ui.GameScreen.Main && e.Button == MouseButtons.Left && Ui.Hud.ArrowAt(game) is { IsEmpty: false } way)
             {
@@ -307,6 +416,7 @@ internal sealed class GameWindow : Form
             if (panel || hud.State == Ui.GameScreen.Popup)
             {
                 onPanel = true;
+                pressedInGame = clock.Elapsed.TotalSeconds;
                 buttons |= Bit(e.Button);
                 SendToGame(game);
                 return;
@@ -319,6 +429,7 @@ internal sealed class GameWindow : Form
         }
         if (e.Button == MouseButtons.Middle && ModifierKeys.HasFlag(Keys.Control)) { zoom = 1; pan = default; Invalidate(); return; }
         if (InIntro) { Send(Keys.Space, true); return; }
+        pressedInGame = clock.Elapsed.TotalSeconds;
         buttons |= Bit(e.Button);
         SendMouse(e.Location);
     }
@@ -326,17 +437,29 @@ internal sealed class GameWindow : Form
     protected override void OnMouseUp(MouseEventArgs e)
     {
         if (InIntro) { Send(Keys.Space, false); return; }
+        if (onSwitch) { onSwitch = false; return; }
         if (!scrolling.IsEmpty) { scrolling = Point.Empty; return; }
+        if (stepper?.Release() == true) { Invalidate(); return; }
         if (!overlaid || onPanel)
         {
-            buttons &= ~Bit(e.Button);
-            if (!overlaid) SendMouse(e.Location);
-            else
+            // A press and release between two ticks would go unseen by the game: hold it a moment.
+            int bit = Bit(e.Button);
+            var at = e.Location;
+            bool classicScreen = !overlaid;
+            void LetGo()
             {
-                hud.ToGame(e.Location, out var game);
-                SendToGame(game);
+                buttons &= ~bit;
+                if (classicScreen) SendMouse(at);
+                else
+                {
+                    hud.ToGame(at, out var game);
+                    SendToGame(game);
+                }
+                if (buttons == 0) onPanel = false;
             }
-            if (buttons == 0) onPanel = false;
+            double due = pressedInGame + 0.1;
+            if (clock.Elapsed.TotalSeconds >= due) LetGo();
+            else later.Enqueue((due, LetGo));
             return;
         }
         bool add = ModifierKeys.HasFlag(Keys.Shift);
@@ -374,6 +497,20 @@ internal sealed class GameWindow : Form
         if (e.KeyCode == Keys.F10)
         {
             sound.UseAmiga = !sound.UseAmiga;
+            SetTitle();
+            e.Handled = e.SuppressKeyPress = true;
+            return;
+        }
+        if (e.KeyCode == Keys.F3)
+        {
+            fast = !fast;
+            SetTitle();
+            e.Handled = e.SuppressKeyPress = true;
+            return;
+        }
+        if (e.KeyCode == Keys.F4)
+        {
+            moneyCheat = !moneyCheat;
             SetTitle();
             e.Handled = e.SuppressKeyPress = true;
             return;
@@ -417,7 +554,7 @@ internal sealed class GameWindow : Form
             buttons = 0;
             onPanel = false;
         }
-        else if (!overlaid || !MapKey(e)) Send(e.KeyCode, true);
+        else if (!overlaid || hud.State != Ui.GameScreen.Main || machine.Numbers.Active || !MapKey(e)) Send(e.KeyCode, true);   // in a game window, digits are for its number boxes
         e.Handled = e.SuppressKeyPress = true;
     }
 
@@ -450,6 +587,7 @@ internal sealed class GameWindow : Form
 
     private void Send(Keys key, bool down)
     {
+        if (key is >= Keys.NumPad0 and <= Keys.NumPad9) key = Keys.D0 + (key - Keys.NumPad0);   // the game knows the top row
         byte scan = (byte)MapVirtualKey((uint)key, 0);
         if (scan == 0 || scan >= 0x80) return;
         char ascii = (char)MapVirtualKey((uint)key, 2);

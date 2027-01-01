@@ -20,7 +20,7 @@ internal static class Script
     {
         var frame = new uint[320 * 200];
         Directory.CreateDirectory(outputDirectory);
-        void Seconds(double s) => machine.Run((long)(s * Machine.InstructionsPerSecond));
+        void Seconds(double s) => machine.Run((long)(s * machine.Rate));
 
         foreach (string command in script.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
@@ -362,6 +362,33 @@ internal static class Script
                     Send("OnKeyDown", new KeyEventArgs(Enum.Parse<Keys>(a[1])));
                     Pump(0.5);
                     break;
+                case "uihold":                         // uihold <x> <y> <seconds>: press and keep pressed
+                {
+                    var at = new Point(int.Parse(a[1]), int.Parse(a[2]));
+                    Send("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, at.X, at.Y, 0));
+                    Pump(double.Parse(a[3], System.Globalization.CultureInfo.InvariantCulture));
+                    Send("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, at.X, at.Y, 0));
+                    Pump(0.5);
+                    break;
+                }
+                case "uitap":                          // press and release with nothing between
+                {
+                    var at = new Point(int.Parse(a[1]), int.Parse(a[2]));
+                    Send("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, at.X, at.Y, 0));
+                    Pump(0.3);
+                    Send("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, at.X, at.Y, 0));
+                    Send("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, at.X, at.Y, 0));
+                    Pump(2);
+                    break;
+                }
+                case "animcheck":
+                {
+                    string Frames() => string.Join(" ", Enumerable.Range(0, 102 * 77).Select(i => (Cell: i, Word: machine.Ram[0x1420 + 0xB9DA + i * 2] | machine.Ram[0x1420 + 0xB9DB + i * 2] << 8))
+                        .Where(c => (c.Word & 0x400) != 0 && (c.Word & 0x3FF) is >= 1 and <= 13).Select(c => $"{c.Cell % 102},{c.Cell / 102}:{c.Word & 0x3FF}"));
+                    Console.WriteLine($"view {machine.Ram[0x1420 + 0x2CE9]},{machine.Ram[0x1420 + 0x2CEB]}");
+                    for (int k = 0; k < 4; k++) { Console.WriteLine("frames " + Frames()); Pump(0.37); }
+                    break;
+                }
                 case "uiwait":
                     Pump(double.Parse(a[1], System.Globalization.CultureInfo.InvariantCulture));
                     break;

@@ -21,10 +21,12 @@ internal sealed class MapView : IDisposable
     private readonly ushort[] depth = new ushort[MapRenderer.WorldWidth * MapRenderer.WorldHeight];
     private readonly Teleports teleports;
     private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
-    private Bitmap under, frame;               // the window's picture without and with effects
+    private double drawCost;
+    /// <summary>Seconds the last redraw of the map took.</summary>
+    public double Cost { get; private set; }
+    private Bitmap frame;                      // the window's picture
     private (PointF, float, Size, long, bool) underIs;
     private readonly uint[] pixels = new uint[MapRenderer.WorldWidth * MapRenderer.WorldHeight];
-    private readonly Bitmap world = new(MapRenderer.WorldWidth, MapRenderer.WorldHeight, PixelFormat.Format32bppPArgb);
     private SmoothTiles smoothTiles, closeTiles;     // three times enlarged, and nine for looking closely
     private const float CloseZoom = 3.5f;
     private int Passes => zoom > CloseZoom ? 2 : 1;
@@ -95,6 +97,124 @@ internal sealed class MapView : IDisposable
         Limit();
     }
 
+    // The switches: found deposits marked, and what radar cannot see greyed.
+    public bool ShowOre { get; set; }
+    public bool ShowFuel { get; set; }
+    public bool ShowRange { get => showRange; set { showRange = value; drawn = 0; patch?.Dispose(); patch = null; } }
+    private bool showRange = true;
+    public bool ShowPower { get => showPower; set { showPower = value; drawn = 0; patch?.Dispose(); patch = null; } }
+    private bool showPower;
+    private bool[] powered;
+    private List<(int Column, int Row)> pods = [];
+    private List<(int From, int To)> links = [];
+    private readonly ushort[] owner = new ushort[MapRenderer.WorldWidth * MapRenderer.WorldHeight];
+    private ushort[] markedOwner;
+    private bool[] cover;
+    private int coverHash;
+    private List<(int Column, int Row)> ore = [], fuel = [];
+
+    /// <summary>Reads the radar cover and the deposits again; true if the cover has changed.</summary>
+    private bool Survey()
+    {
+        cover = map.RadarCover();
+        powered = map.PowerCover();
+        var standing = map.FluxPods();
+        if (!standing.SequenceEqual(pods))
+        {
+            pods = standing;
+            links = PowerArcs.Links(pods);
+        }
+        ore = map.Deposits(false);
+        fuel = map.Deposits(true);
+        var hash = new HashCode();
+        hash.AddBytes(System.Runtime.InteropServices.MemoryMarshal.AsBytes(cover.AsSpan()));
+        hash.AddBytes(System.Runtime.InteropServices.MemoryMarshal.AsBytes(powered.AsSpan()));
+        int now = hash.ToHashCode();
+        bool changed = now != coverHash;
+        coverHash = now;
+        return changed;
+    }
+
+    /// <summary>
+    /// Colours whatever belongs to each cell for the switches that are on: greyed slightly out of radar
+    /// range, and tinted violet where a flux pod can power a building.
+    /// </summary>
+    private void Shade(uint[] picture, ushort[] cells)
+    {
+        bool range = showRange && cover != null, power = showPower && powered != null;
+        if (!range && !power) return;
+        Parallel.For(0, picture.Length / MapRenderer.WorldWidth, row =>
+        {
+          for (int i = row * MapRenderer.WorldWidth, end = i + MapRenderer.WorldWidth; i < end; i++)
+          {
+            int cell = cells[i];
+            if (cell == 0) continue;
+            bool unseen = range && !cover[cell], lit = power && powered[cell];
+            if (!unseen && !lit) continue;
+            uint c = picture[i];
+            int r = (int)(c >> 16 & 255), g = (int)(c >> 8 & 255), b = (int)(c & 255);
+            if (unseen)
+            {
+                // Half way to its own grey, and only a touch darker.
+                int grey = (r * 3 + g * 6 + b) / 10;
+                (r, g, b) = ((r + grey) * 7 / 16, (g + grey) * 7 / 16, (b + grey) * 7 / 16);
+            }
+            // Violet: like nothing any of the worlds is made of, snow included.
+            if (lit) (r, g, b) = ((r * 3 + 165 * 2) / 5, (g * 3 + 40 * 2) / 5, (b * 3 + 255 * 2) / 5);
+            picture[i] = 0xFF000000u | (uint)r << 16 | (uint)g << 8 | (uint)b;
+          }
+        });
+    }
+
+    /// <summary>The edge of the powered ground, and the arcs between the flux pods.</summary>
+    private void PaintPower(Graphics g, PointF from)
+    {
+        if (powered == null) return;
+        PointF At(float x, float y) => new((x - from.X) * zoom, (y - from.Y) * zoom);
+        bool Lit(int column, int row) =>
+            column >= 0 && row >= 0 && column < GameMap.Columns && row < GameMap.Rows && powered[row * GameMap.Columns + column];
+
+        using var edge = new Pen(Color.FromArgb(235, 215, 70, 255), Math.Max(1.5f, zoom));
+        for (int row = 0; row < GameMap.Rows; row++)
+            for (int column = 0; column < GameMap.Columns; column++)
+            {
+                if (!Lit(column, row)) continue;
+                var (x, bottom) = MapRenderer.Position(column, row);
+                PointF top = At(x + 16, bottom - 15), right = At(x + 32, bottom - 7), low = At(x + 16, bottom + 1), left = At(x, bottom - 7);
+                if (!Lit(column - 1, row)) g.DrawLine(edge, left, top);
+                if (!Lit(column + 1, row)) g.DrawLine(edge, right, low);
+                if (!Lit(column, row - 1)) g.DrawLine(edge, top, right);
+                if (!Lit(column, row + 1)) g.DrawLine(edge, low, left);
+            }
+
+        var points = pods.Select(p =>
+        {
+            var (x, bottom) = MapRenderer.Position(p.Column, p.Row);
+            return At(x + MapRenderer.HalfWidth, bottom - 12);           // near the top of the pod
+        }).ToList();
+        PowerArcs.Draw(g, points, links, zoom, Now);
+    }
+
+    private void PaintDeposits(Graphics g, PointF from, List<(int Column, int Row)> cells, Color inside, Color outline)
+    {
+        using var fill = new SolidBrush(inside);
+        using var edge = new Pen(outline, Math.Max(1, zoom * 0.7f));
+        var diamond = new PointF[4];
+        foreach (var (column, row) in cells)
+        {
+            var (x, bottom) = MapRenderer.Position(column, row);
+            float cx = (x + MapRenderer.HalfWidth - from.X) * zoom, cy = (bottom + 1 - MapRenderer.HalfHeight - from.Y) * zoom;
+            float w = (MapRenderer.HalfWidth - 3) * zoom, h = (MapRenderer.HalfHeight - 1.5f) * zoom;
+            if (cx < -w || cy < -h || cx > window.Width + w || cy > window.Height + h) continue;
+            diamond[0] = new PointF(cx, cy - h);
+            diamond[1] = new PointF(cx + w, cy);
+            diamond[2] = new PointF(cx, cy + h);
+            diamond[3] = new PointF(cx - w, cy);
+            g.FillPolygon(fill, diamond);
+            g.DrawPolygon(edge, diamond);
+        }
+    }
+
     private HashSet<int> colony = [];          // the cells built on, when last looked
 
     /// <summary>
@@ -151,7 +271,7 @@ internal sealed class MapView : IDisposable
     private const int PatchWidth = 48, PatchHeight = 80, PatchSide = 8;   // the tallest tile, and art round it to smooth with
     private uint[] marked;                                     // the whole map with the square in that cell's place
     private Bitmap patch;
-    private ((int Column, int Row) Cell, long Drawn, int Factor) patchIs;
+    private ((int Column, int Row) Cell, int Under, int Factor) patchIs;
     private ScaleFx patchScaler;
 
     /// <summary>Where the pointer is over the map, in window pixels: the cell there is marked.</summary>
@@ -171,7 +291,11 @@ internal sealed class MapView : IDisposable
         int factor = passes == 0 ? 1 : passes == 1 ? ScaleFx.Factor : ScaleFx.Factor * ScaleFx.Factor;
         var (x, bottom) = MapRenderer.Position(column, row);
         int left = x - PatchSide, top = bottom + 1 + PatchSide - PatchHeight;
-        var wanted = ((column, row), drawn, factor);
+        var under = new HashCode();                 // the map where the patch goes
+        for (int y = Math.Max(0, top); y < Math.Min(MapRenderer.WorldHeight, top + PatchHeight); y++)
+            for (int i = Math.Max(0, left); i < Math.Min(MapRenderer.WorldWidth, left + PatchWidth); i++)
+                under.Add(pixels[y * MapRenderer.WorldWidth + i]);
+        var wanted = ((column, row), under.ToHashCode(), factor);
         if (patch == null || patchIs != wanted)
         {
             patchIs = wanted;
@@ -186,7 +310,9 @@ internal sealed class MapView : IDisposable
     private void MakePatch(int column, int row, int left, int top, int passes, int factor)
     {
         marked ??= new uint[pixels.Length];
-        map.DrawWithSquare(column, row, marked);
+        markedOwner ??= new ushort[pixels.Length];
+        map.DrawWithSquare(column, row, marked, markedOwner);
+        Shade(marked, markedOwner);
         bool standing = map.StandsUp(column, row);
 
         var whole = new uint[PatchWidth * PatchHeight];
@@ -226,12 +352,16 @@ internal sealed class MapView : IDisposable
     {
         long now = map.Fingerprint();
         var looking = map.View;
+        // Radar can change with no change to the map.
+        if (Survey()) drawn = 0;
         if (now == drawn && looking == view) return false;
         if (looking != view) Follow(looking);
         if (now != drawn)
         {
-            MapRenderer.DrawAll(map, pixels, depth);
-            Screen_.Fill(world, pixels);
+            var drawing = System.Diagnostics.Stopwatch.StartNew();
+            MapRenderer.DrawAll(map, pixels, depth, owner);
+            Shade(pixels, owner);
+            drawCost = drawing.Elapsed.TotalSeconds;
             smoothTiles?.Changed();
             closeTiles?.Changed();
             effects.Watch(Now);
@@ -243,7 +373,20 @@ internal sealed class MapView : IDisposable
 
     public void Resize(Size size) { window = size; Limit(); }
 
-    private float FitZoom => Math.Min((float)window.Width / world.Width, (float)window.Height / world.Height);
+    /// <summary>Window pixels for each pixel of the art.</summary>
+    public float Magnification => zoom;
+
+    /// <summary>Zooms to a magnification, keeping the middle of the window where it is.</summary>
+    public void Magnify(float to)
+    {
+        zoom = to;
+        Limit();
+    }
+
+    // Out to a quarter, or further if the window is so small that the whole map needs it.
+    private float MinZoom => Math.Min(0.25f, FitZoom);
+
+    private float FitZoom => Math.Min((float)window.Width / MapRenderer.WorldWidth, (float)window.Height / MapRenderer.WorldHeight);
 
     private PointF TopLeft => new(centre.X - window.Width / zoom / 2, centre.Y - window.Height / zoom / 2);
 
@@ -251,7 +394,7 @@ internal sealed class MapView : IDisposable
     public void Zoom(Point pointer, int steps)
     {
         var at = new PointF(TopLeft.X + pointer.X / zoom, TopLeft.Y + pointer.Y / zoom);
-        zoom = Math.Clamp(zoom * MathF.Pow(1.25f, steps), FitZoom, Math.Max(MaxZoom, FitZoom));
+        zoom = Math.Clamp(zoom * MathF.Pow(1.25f, steps), MinZoom, Math.Max(MaxZoom, FitZoom));
         centre = new PointF(at.X - (pointer.X - window.Width / 2f) / zoom, at.Y - (pointer.Y - window.Height / 2f) / zoom);
         Limit();
     }
@@ -311,21 +454,19 @@ internal sealed class MapView : IDisposable
     /// <summary>Keeps the map filling the window, or centred along a side where it is smaller than that.</summary>
     private void Limit()
     {
-        zoom = Math.Clamp(zoom, FitZoom, Math.Max(MaxZoom, FitZoom));
+        zoom = Math.Clamp(zoom, MinZoom, Math.Max(MaxZoom, FitZoom));
         static float Along(float value, float shown, float size) =>
             shown >= size ? size / 2 : Math.Clamp(value, shown / 2, size - shown / 2);
-        centre = new PointF(Along(centre.X, window.Width / zoom, world.Width), Along(centre.Y, window.Height / zoom, world.Height));
+        centre = new PointF(Along(centre.X, window.Width / zoom, MapRenderer.WorldWidth), Along(centre.Y, window.Height / zoom, MapRenderer.WorldHeight));
     }
 
     public void Paint(Graphics g)
     {
         var from = TopLeft;
         var wanted = (from, zoom, window, drawn, Smooth);
-        if (under == null || under.Size != window)
+        if (frame == null || frame.Size != window)
         {
-            under?.Dispose();
             frame?.Dispose();
-            under = new Bitmap(window.Width, window.Height, PixelFormat.Format32bppPArgb);
             frame = new Bitmap(window.Width, window.Height, PixelFormat.Format32bppPArgb);
             shaders.Width = window.Width;
             shaders.Height = window.Height;
@@ -337,9 +478,10 @@ internal sealed class MapView : IDisposable
         // The map itself is only redrawn when it or the view changes; effects go over it every time.
         if (wanted != underIs || Unfinished)
         {
-            using (var picture = Graphics.FromImage(under)) PaintMap(picture, from);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            PaintMap(from);
+            Cost = watch.Elapsed.TotalSeconds + drawCost;
             underIs = wanted;
-            Copy(under, shaders.Under, toBitmap: false);
         }
 
         g.PixelOffsetMode = PixelOffsetMode.Half;
@@ -349,47 +491,42 @@ internal sealed class MapView : IDisposable
             (shaders.Depth, shaders.DepthWidth, shaders.From, shaders.Zoom) = (depth, MapRenderer.WorldWidth, from, zoom);
             effects.Render(shaders, from, zoom, Now);
             if (teleports?.Active == true) teleports.Render(shaders, from, zoom);
-            Copy(frame, shaders.Frame, toBitmap: true);
+            Copy(frame, shaders.Frame);
         }
+        else Copy(frame, shaders.Under);
         g.CompositingMode = CompositingMode.SourceCopy;
         g.InterpolationMode = InterpolationMode.NearestNeighbor;
-        g.DrawImage(Effects ? frame : under, new Rectangle(Point.Empty, window));
+        g.DrawImage(frame, new Rectangle(Point.Empty, window));
         g.CompositingMode = CompositingMode.SourceOver;
         PaintMarks(g, from);
     }
 
-    private static void Copy(Bitmap bitmap, int[] pixels, bool toBitmap)
+    private static void Copy(Bitmap bitmap, int[] pixels)
     {
-        var data = bitmap.LockBits(new Rectangle(Point.Empty, bitmap.Size),
-            toBitmap ? ImageLockMode.WriteOnly : ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
-        if (toBitmap) Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
-        else Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+        var data = bitmap.LockBits(new Rectangle(Point.Empty, bitmap.Size), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+        Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
         bitmap.UnlockBits(data);
     }
 
-    private void PaintMap(Graphics g, PointF from)
+    private void PaintMap(PointF from)
     {
-        // Sharp pixels close up; smoothed when shrinking, so the ground does not shimmer.
-        g.InterpolationMode = zoom >= 1.5f ? InterpolationMode.NearestNeighbor : InterpolationMode.HighQualityBilinear;
-        g.PixelOffsetMode = PixelOffsetMode.Half;
-        g.Clear(Color.Black);
-        var whole = new RectangleF(-from.X * zoom, -from.Y * zoom, world.Width * zoom, world.Height * zoom);
-        bool smoothed = Smooth && zoom >= 1.5f;
-        g.DrawImage(world, whole);
         Unfinished = false;
-        if (smoothed)
+        if (Smooth && zoom >= 1.5f)
         {
-            // Enlarged by more than the zoom, then shrunk to fit the window, which antialiases the edges.
+            // Enlarged by more than the zoom, then blended down to fit the window, which antialiases the edges.
             var tiles = Passes == 1 ? smoothTiles ??= new SmoothTiles(pixels, 256, 1) : closeTiles ??= new SmoothTiles(pixels, 64, 2);
-            g.InterpolationMode = zoom < tiles.Factor ? InterpolationMode.HighQualityBilinear : InterpolationMode.Bilinear;
-            Unfinished = !tiles.Paint(g, from, zoom, window);
+            Unfinished = !tiles.Paint(shaders.Under, window, from, zoom);
         }
-
+        else SmoothTiles.PaintPlain(pixels, shaders.Under, window, from, zoom);
     }
 
     /// <summary>The outline of the game's view, the selection and the message, over everything.</summary>
     private void PaintMarks(Graphics g, PointF from)
     {
+        if (ShowPower) PaintPower(g, from);
+        // Brown ore and black fuel, each with a paler edge so that it shows on dark ground too.
+        if (ShowOre) PaintDeposits(g, from, ore, Color.FromArgb(225, 125, 78, 32), Color.FromArgb(245, 215, 165, 100));
+        if (ShowFuel) PaintDeposits(g, from, fuel, Color.FromArgb(225, 8, 8, 10), Color.FromArgb(245, 135, 135, 145));
         PaintSquare(g, from);
         // Outline the 8 x 8 area the game's own screen is showing.
         PointF Corner(int columns, int rows)
@@ -422,9 +559,7 @@ internal sealed class MapView : IDisposable
         machine.Shot = null;
         smoothTiles?.Dispose();
         closeTiles?.Dispose();
-        under?.Dispose();
         frame?.Dispose();
         patch?.Dispose();
-        world.Dispose();
     }
 }

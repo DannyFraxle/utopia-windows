@@ -16,14 +16,14 @@ internal sealed partial class GameMap
     /// Draws the whole map as it would be with the square in this cell's place. The cell is changed only
     /// while drawing, between the game's instructions, and then put back.
     /// </summary>
-    public void DrawWithSquare(int column, int row, uint[] target)
+    public void DrawWithSquare(int column, int row, uint[] target, ushort[] owner)
     {
         int at = CellBase + row * RowBytes + column * 2;
         byte low = Ram[at], high = Ram[at + 1];
         int word = (high << 8 | low) & ~0x3FF | (SelectionTile + 1);
         Ram[at] = (byte)word;
         Ram[at + 1] = (byte)(word >> 8);
-        MapRenderer.DrawAll(this, target);
+        MapRenderer.DrawAll(this, target, null, owner);
         Ram[at] = low;
         Ram[at + 1] = high;
     }

@@ -28,19 +28,20 @@ internal static class MapRenderer
     /// The whole map, WorldWidth x WorldHeight pixels. depth, if given, gets how near the front each pixel's
     /// picture stands (column + row of its cell), and 0 for ground, which can hide nothing behind it.
     /// </summary>
-    public static void DrawAll(GameMap map, uint[] target, ushort[] depth = null)
+    public static void DrawAll(GameMap map, uint[] target, ushort[] depth = null, ushort[] owner = null)
     {
         Array.Fill(target, 0xFF000000u);
         if (depth != null) Array.Clear(depth);
+        if (owner != null) Array.Clear(owner);
         var (x, bottom) = Position(0, 0);
-        Draw(map, target, WorldWidth, WorldHeight, 0, 0, GameMap.Columns, GameMap.Rows, x, bottom, depth);
+        Draw(map, target, WorldWidth, WorldHeight, 0, 0, GameMap.Columns, GameMap.Rows, x, bottom, depth, owner);
     }
 
     /// <summary>
     /// A block of cells and what is moving on them. x and bottom place the block's first cell.
     /// </summary>
     public static void Draw(GameMap map, uint[] target, int width, int height,
-        int firstColumn, int firstRow, int columns, int rows, int x, int bottom, ushort[] depth = null)
+        int firstColumn, int firstRow, int columns, int rows, int x, int bottom, ushort[] depth = null, ushort[] owner = null)
     {
         var (inMap, onTop) = map.Movers();
         // Like the game, each mover is drawn just after its own cell, so nearer tiles can hide it.
@@ -52,7 +53,8 @@ internal static class MapRenderer
             int tile = map.Tile(firstColumn + column, firstRow + row);
             DrawTile(map, tile, target, width, height,
                 x + (column - row) * HalfWidth, bottom + (column + row) * HalfHeight,
-                depth, depth == null || map.IsFlat(tile) ? 0 : firstColumn + column + firstRow + row);
+                depth, depth == null || map.IsFlat(tile) ? 0 : firstColumn + column + firstRow + row,
+                owner, (firstRow + row) * GameMap.Columns + firstColumn + column);
         }
 
         void Place(Mover m)
@@ -70,7 +72,7 @@ internal static class MapRenderer
             }
             DrawPicture(map.Colours, map.Picture(m), 0, m.Height, target, width, height,
                 x + (column - row) * HalfWidth + m.DX, bottom + (column + row) * HalfHeight + m.DY,
-                depth, m.Column + m.Row + 2);
+                depth, m.Column + m.Row + 2, owner, (m.Row + 1) * GameMap.Columns + m.Column + 1);
         }
 
         // Back to front: one diagonal of cells after another, so nearer tiles cover farther ones.
@@ -92,20 +94,21 @@ internal static class MapRenderer
     ];
 
     internal static void DrawTile(GameMap map, int tile, uint[] target, int width, int height, int x, int bottom,
-        ushort[] depth = null, int level = 0)
+        ushort[] depth = null, int level = 0, ushort[] owner = null, int cell = 0)
     {
         if (map.TryGetPicture(tile, out byte paletteBase, out int rows, out var pixels))
-            DrawPicture(map.Colours, pixels, paletteBase, rows, target, width, height, x, bottom, depth, level);
+            DrawPicture(map.Colours, pixels, paletteBase, rows, target, width, height, x, bottom, depth, level, owner, cell);
     }
 
     /// <summary>A 32 pixel wide, four-bit picture whose rows run upwards from the bottom.</summary>
     private static void DrawPicture(uint[] colours, ReadOnlySpan<byte> pixels, byte paletteBase, int rows,
-        uint[] target, int width, int height, int x, int bottom, ushort[] depth, int level)
+        uint[] target, int width, int height, int x, int bottom, ushort[] depth, int level, ushort[] owner, int cell)
     {
         void Put(int to, int colour)
         {
             target[to] = colours[(byte)(paletteBase + colour)];
             if (depth != null) depth[to] = (ushort)level;
+            if (owner != null) owner[to] = (ushort)cell;          // 0, the corner cell, is never shaded
         }
 
         for (int line = 0; line < rows; line++)
