@@ -1,0 +1,42 @@
+# Which GS sound stands in for each of the game's custom Roland MT-32 instruments.
+# "name = program N" uses General MIDI program N (counting from 0);
+# "name = drum N" plays drum key N on the drum channel. Names match from the start.
+# These are first guesses from the names: change any that sound wrong.
+
+Explode    = program 127
+Taiko      = program 116
+Thud       = drum 36
+Blip       = program 80
+Syn Mallet = program 98
+STRONNG PA = program 89
+Str Sect   = program 48
+Harp       = program 46
+SITARISH   = program 104
+Chorale    = program 52
+Bird Tweet = program 123
+Flute      = program 73
+Vibe       = program 11
+Sax        = program 65
+Celesta    = program 8
+Elec Perc  = program 118
+HIHAT      = drum 42
+Cymbal     = drum 49
+SHORTTRUMP = program 56
+MiniBass   = program 38
+Brs Sect   = program 61
+Chicago    = program 62
+Trumpet    = program 56
+SNARE      = drum 38
+Slap Bass  = program 37
+Syn Brass  = program 63
+Pipe Org   = program 19
+Elec Org   = program 16
+Panpipes   = program 75
+64 TYPE    = program 81
+title musi = program 0
+uldrum     = drum 47
+j-906      = program 90
+che1b      = program 0
+inor       = program 0
+ajor       = program 0
+ir2        = program 0

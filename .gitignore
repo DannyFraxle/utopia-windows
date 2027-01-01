@@ -1,0 +1,11 @@
+# The original games are not part of this repository: supply your own copies.
+/pc dos/
+/amiga whdload/
+# Made from the originals, or by building.
+/analysis/
+/build/
+/save/
+bin/
+obj/
+__pycache__/
+*.pyc

@@ -1,0 +1,17 @@
+# Which Amiga effect stands in for each of the game's ten effects.
+# "game effect = amiga effect [volume percent]"
+#
+# Amiga effects: 0 sample A low pitch (long), 1 sample A middle pitch, 2 sample A high and quiet,
+#                3 sample B, 4 short beep, 5 longer beep.
+# These pairings are guesses from the game's effect names: change any that sound wrong.
+
+0 = 0        # land explosion
+1 = 3        # missile
+2 = 1 50     # land explosion, quiet
+3 = 2        # sprite, loud
+4 = 2 50     # sprite, quiet
+5 = 3        # gun, loud
+6 = 3 45     # gun, quiet
+7 = 4        # click
+8 = 4        # beep
+9 = 5        # beeps
